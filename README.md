@@ -26,7 +26,8 @@ src/main/java/com/fiapx/auth/
 
 ## Contratos da API
 
-Documentação interativa **Swagger UI** disponível em `/swagger-ui.html` (e spec OpenAPI em `/v3/api-docs`).
+Documentação interativa **Swagger UI** disponível em `/swagger-ui.html` (e spec OpenAPI em `/v3/api-docs`).  
+Uma collection Postman pronta com captura automática do JWT está disponível em [`docs/FIAPX_Auth_Service.postman_collection.json`](docs/FIAPX_Auth_Service.postman_collection.json).
 
 | Método | Rota | Autenticação | Descrição | Retornos |
 |---|---|---|---|---|
@@ -98,3 +99,18 @@ Para rodar toda a suíte de verificação e checagem de cobertura:
 ```bash
 mvn clean verify
 ```
+
+---
+
+## Deploy no Kubernetes (AWS EKS) e CI/CD
+
+Os manifestos Kubernetes ficam em `k8s/` ([deployment.yaml](k8s/deployment.yaml), [service.yaml](k8s/service.yaml), [configmap.yaml](k8s/configmap.yaml), [secret.yaml](k8s/secret.yaml), [hpa.yaml](k8s/hpa.yaml)) e a esteira em [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
+- **Serviço interno no cluster (para `fiapx-video-api` validar JWT via JWKS):**
+  `http://fiapx-auth-service:8080/api/v1/auth/.well-known/jwks.json`
+- **Secrets no GitHub Actions para deploy no EKS:**
+  - `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (e `AWS_SESSION_TOKEN` se usar AWS Academy)
+  - `DB_URL` (opcional se `/fiapx/db/auth_endpoint` existir no SSM Parameter Store), `DB_USERNAME`, `DB_PASSWORD`
+  - `JWT_PRIVATE_KEY_PEM`, `JWT_PUBLIC_KEY_PEM` (par de chaves RSA PKCS#8 / X.509 para assinatura consistente entre réplicas)
+- **Variables no GitHub Actions:**
+  - `AWS_REGION` (padrão `us-east-1`), `ECR_REPOSITORY` (padrão `fiapx-auth-service`), `EKS_CLUSTER_NAME` (padrão `fiapx-eks-cluster`), `K8S_NAMESPACE` (padrão `fiapx`), `CORS_ALLOWED_ORIGIN_PATTERNS` (URL do `fiapx-web`).

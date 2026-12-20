@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fiapx-auth-configmap
+  namespace: fiapx
+  labels:
+    app.kubernetes.io/name: fiapx-auth-service
+data:
+  SERVER_PORT: "8080"
+  BCRYPT_STRENGTH: "12"
+  JWT_ISSUER: "fiapx-auth-service"
+  JWT_EXPIRATION_SECONDS: "3600"
+  JWT_KEY_ID: "fiapx-auth-key-1"
+  FLYWAY_ENABLED: "true"
+  CORS_ALLOWED_ORIGIN_PATTERNS: "${CORS_ALLOWED_ORIGIN_PATTERNS}"

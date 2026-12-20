@@ -5,10 +5,34 @@ on:
     branches: [main]
   push:
     branches: [main, "feature/**"]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Ação a executar"
+        required: true
+        type: choice
+        options:
+          - apply
+          - destroy
+        default: apply
+      confirm:
+        description: 'Para destroy, digite "destroy" para confirmar'
+        required: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'fiapx-auth-service' }}
+  EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME || 'fiapx-eks-cluster' }}
+  K8S_NAMESPACE: ${{ vars.K8S_NAMESPACE || 'fiapx' }}
 
 jobs:
   build-and-test:
     name: Build, Clean Arch & Tests
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'apply')
     runs-on: ubuntu-latest
 
     steps:
@@ -32,10 +56,13 @@ jobs:
           name: jacoco-report
           path: target/site/jacoco
 
-  docker-and-scan:
-    name: Docker Build & Trivy Scan
-    runs-on: ubuntu-latest
+  docker-scan-and-push:
+    name: Docker Build, Trivy Scan & ECR Push
     needs: build-and-test
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'apply')
+    runs-on: ubuntu-latest
+    outputs:
+      image_uri: ${{ steps.image-meta.outputs.image_uri }}
 
     steps:
       - name: Checkout repository
@@ -44,7 +71,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build Docker image
+      - name: Build local Docker image for scan
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -59,3 +86,142 @@ jobs:
           exit-code: "1"
           ignore-unfixed: true
           severity: CRITICAL,HIGH
+
+      - name: Configure AWS credentials
+        if: (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && secrets.AWS_ACCESS_KEY_ID != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        if: (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && secrets.AWS_ACCESS_KEY_ID != ''
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Ensure ECR repository exists and push image
+        id: image-meta
+        if: (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && secrets.AWS_ACCESS_KEY_ID != ''
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" >/dev/null 2>&1 || \
+            aws ecr create-repository --repository-name "$ECR_REPOSITORY" --image-scanning-configuration scanOnPush=true
+
+          IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
+          docker tag "fiapx-auth-service:${IMAGE_TAG}" "$IMAGE_URI"
+          docker tag "fiapx-auth-service:${IMAGE_TAG}" "${ECR_REGISTRY}/${ECR_REPOSITORY}:latest"
+          docker push "$IMAGE_URI"
+          docker push "${ECR_REGISTRY}/${ECR_REPOSITORY}:latest"
+
+          echo "image_uri=$IMAGE_URI" >> "$GITHUB_OUTPUT"
+
+  deploy-eks:
+    name: Deploy to AWS EKS
+    needs: docker-scan-and-push
+    if: (github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'apply')) && needs.docker-scan-and-push.outputs.image_uri != ''
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig for EKS
+        run: aws eks update-kubeconfig --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION"
+
+      - name: Install envsubst
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gettext-base
+
+      - name: Resolve RDS endpoint from SSM if DB_URL secret is not provided
+        id: db
+        env:
+          CONFIGURED_DB_URL: ${{ secrets.DB_URL }}
+        run: |
+          if [ -n "$CONFIGURED_DB_URL" ]; then
+            echo "db_url=$CONFIGURED_DB_URL" >> "$GITHUB_OUTPUT"
+          else
+            RDS_ENDPOINT=$(aws ssm get-parameter --name "/fiapx/db/auth_endpoint" --query "Parameter.Value" --output text)
+            echo "db_url=jdbc:postgresql://${RDS_ENDPOINT}:5432/auth_db?sslmode=require" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ensure Kubernetes namespace exists
+        run: kubectl create namespace "$K8S_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Apply ConfigMap
+        env:
+          CORS_ALLOWED_ORIGIN_PATTERNS: ${{ vars.CORS_ALLOWED_ORIGIN_PATTERNS || 'http://localhost:*,http://127.0.0.1:*' }}
+        run: envsubst < k8s/configmap.yaml | kubectl apply -f -
+
+      - name: Apply Secret (DB credentials & RSA JWT keys)
+        env:
+          DB_URL: ${{ steps.db.outputs.db_url }}
+          DB_USERNAME: ${{ secrets.DB_USERNAME }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          JWT_PRIVATE_KEY_PEM: ${{ secrets.JWT_PRIVATE_KEY_PEM }}
+          JWT_PUBLIC_KEY_PEM: ${{ secrets.JWT_PUBLIC_KEY_PEM }}
+        run: |
+          kubectl create secret generic fiapx-auth-secret \
+            --namespace="$K8S_NAMESPACE" \
+            --from-literal=DB_URL="$DB_URL" \
+            --from-literal=DB_USERNAME="$DB_USERNAME" \
+            --from-literal=DB_PASSWORD="$DB_PASSWORD" \
+            --from-literal=JWT_PRIVATE_KEY_PEM="$JWT_PRIVATE_KEY_PEM" \
+            --from-literal=JWT_PUBLIC_KEY_PEM="$JWT_PUBLIC_KEY_PEM" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Apply Deployment, Service and HPA
+        env:
+          IMAGE_URI: ${{ needs.docker-scan-and-push.outputs.image_uri }}
+        run: |
+          sed -i "s|image: fiapx-auth-service:latest|image: ${IMAGE_URI}|" k8s/deployment.yaml
+          kubectl apply -f k8s/deployment.yaml
+          kubectl apply -f k8s/service.yaml
+          kubectl apply -f k8s/hpa.yaml
+
+      - name: Wait for rollout completion
+        run: |
+          kubectl rollout status deployment/fiapx-auth-service -n "$K8S_NAMESPACE" --timeout=300s
+          kubectl get pods,svc,hpa -n "$K8S_NAMESPACE" -l app.kubernetes.io/name=fiapx-auth-service
+
+  destroy-eks:
+    name: Remove application from EKS (Manual)
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'destroy' && github.event.inputs.confirm == 'destroy'
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig for EKS
+        run: aws eks update-kubeconfig --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION"
+
+      - name: Delete Kubernetes resources
+        run: |
+          kubectl delete -f k8s/hpa.yaml --ignore-not-found=true
+          kubectl delete -f k8s/service.yaml --ignore-not-found=true
+          kubectl delete -f k8s/deployment.yaml --ignore-not-found=true
+          kubectl delete secret fiapx-auth-secret -n "$K8S_NAMESPACE" --ignore-not-found=true
+          kubectl delete -f k8s/configmap.yaml --ignore-not-found=true
